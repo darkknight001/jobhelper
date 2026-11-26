@@ -60,6 +60,8 @@ def build() -> AsyncIOScheduler:
                 args=["learn company senders", tracking.learn_senders], id="learn_senders", **common)
     sch.add_job(_safe, CronTrigger(minute=35, timezone=tz),
                 args=["prep retry", prep.retry_pending], id="prep_retry", **common)
+    sch.add_job(_safe, CronTrigger(minute=50, timezone=tz),
+                args=["tidy browser tabs", engine.tidy_tabs], id="tidy_tabs", **common)
     sch.add_job(_pause_watch, IntervalTrigger(minutes=1, timezone=tz), id="pause_watch", **common)
     weekly = s.get("weekly_summary")   # e.g. "sun 19:00"; empty to disable
     if weekly:

@@ -122,6 +122,11 @@ apply:
   max_agent_turns: 50
   # Stop an application that has produced no result after this long (you can Restart it).
   run_timeout_minutes: 20
+  # An application waiting for you keeps its tab open this long, then the tab closes to free memory
+  # (the application stays in the Needs-you queue; answering or Resume reopens the page).
+  park_tab_hours: 2
+  # At most this many waiting tabs stay open; the oldest close first.
+  max_parked_tabs: 3
 
 llm:
   # Per-task models. Opus is the most capable; move scoring to claude-haiku-5-5 or

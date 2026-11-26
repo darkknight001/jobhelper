@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import shutil
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -33,12 +34,33 @@ PLAYWRIGHT_MCP = "@playwright/mcp@0.0.83"
 # opened. The next application works in a new tab; Resume continues in these. In memory only: a
 # restart closes the browser anyway.
 PARKED: dict[int, list[Any]] = {}
+PARKED_AT: dict[int, float] = {}   # application id -> time.time() its tabs were (re)parked
 
 
 async def release_tabs(app_id: int) -> None:
+    PARKED_AT.pop(app_id, None)
     for p in PARKED.pop(app_id, []):
         with contextlib.suppress(Exception):
             await p.close()
+
+
+async def _settle_tabs(ctx: RunContext, art_dir: Path, bctx: Any, before: set, result_pending: bool) -> None:
+    """After a run: park its tabs while the application waits for the user, otherwise close them.
+    A cancelled run (Restart, time limit) closes its tabs too, so none are left untracked."""
+    own = [p for p in bctx.pages if p not in before] or [
+        p for p in PARKED.get(ctx.application_id, []) if not p.is_closed()]
+    if result_pending:
+        await _screenshot(art_dir / "final.png", own[-1] if own else None)
+    keep = result_pending and (ctx.blocker or (ctx.result or {}).get("status") == "ready_to_submit")
+    old = PARKED.pop(ctx.application_id, [])
+    PARKED_AT.pop(ctx.application_id, None)
+    if keep:
+        PARKED[ctx.application_id] = list(dict.fromkeys(old + own))
+        PARKED_AT[ctx.application_id] = time.time()
+    else:
+        for p in dict.fromkeys(old + own):
+            with contextlib.suppress(Exception):
+                await p.close()
 
 
 def release_tabs_soon(app_id: int) -> None:
@@ -47,6 +69,7 @@ def release_tabs_soon(app_id: int) -> None:
         asyncio.get_running_loop().create_task(release_tabs(app_id))
     except RuntimeError:
         PARKED.pop(app_id, None)
+        PARKED_AT.pop(app_id, None)
 
 BROWSER_TOOLS = ["browser_navigate", "browser_navigate_back", "browser_snapshot", "browser_click",
                  "browser_type", "browser_fill_form", "browser_select_option", "browser_file_upload",
@@ -400,42 +423,34 @@ async def run(ctx: RunContext, portal: str, start_url: str) -> dict[str, Any]:
         before = set(bctx.pages)
         parked = PARKED.get(ctx.application_id, [])   # a resumed run continues in its parked tabs
         ctx.page_urls = lambda: [p.url for p in [*bctx.pages, *parked] if p not in before or p in parked]
+        finished = False   # stays False when the run is cancelled (Restart, time limit)
         try:
-            async for msg in query(prompt=prompt, options=options):
-                usage.observe(msg)
-                if isinstance(msg, AssistantMessage):
-                    for b in msg.content:
-                        if isinstance(b, TextBlock):
-                            last_text = b.text
-                elif isinstance(msg, ResultMessage):
-                    result_msg = msg
-        except Exception as exc:
-            log.exception("apply agent crashed")
-            usage.record(result_msg, task="apply", ref=f"app-{ctx.application_id}")
-            if usage.LIMIT_TEXT.search(str(exc)):
-                usage.note_limit_hit(str(exc))
-                if not (ctx.result or ctx.blocker):
-                    # Not the job's fault: it goes back in the queue, no failure alert.
-                    out = {"status": "deferred", "notes": f"Claude usage limit: {exc}"}
-            if out is None and not (ctx.result or ctx.blocker):
-                out = {"status": "failed", "notes": f"agent error: {exc}"}
-        else:
-            usage.record(result_msg, task="apply", ref=f"app-{ctx.application_id}")
-        own = [p for p in bctx.pages if p not in before] or [
-            p for p in PARKED.get(ctx.application_id, []) if not p.is_closed()]
-        if out is None:
-            await _screenshot(art_dir / "final.png", own[-1] if own else None)
-        # Keep the tabs open while the application waits for the user; otherwise close them.
-        # shortcut: a run cancelled mid-way (Restart, timeout) leaves its unparked tabs open until the next
-        # container restart; add cleanup in a finally if tabs pile up.
-        keep = out is None and (ctx.blocker or (ctx.result or {}).get("status") == "ready_to_submit")
-        old = PARKED.pop(ctx.application_id, [])
-        if keep:
-            PARKED[ctx.application_id] = list(dict.fromkeys(old + own))
-        else:
-            for p in dict.fromkeys(old + own):
-                with contextlib.suppress(Exception):
-                    await p.close()
+            try:
+                async for msg in query(prompt=prompt, options=options):
+                    usage.observe(msg)
+                    if isinstance(msg, AssistantMessage):
+                        for b in msg.content:
+                            if isinstance(b, TextBlock):
+                                last_text = b.text
+                    elif isinstance(msg, ResultMessage):
+                        result_msg = msg
+            except Exception as exc:
+                log.exception("apply agent crashed")
+                usage.record(result_msg, task="apply", ref=f"app-{ctx.application_id}")
+                if usage.LIMIT_TEXT.search(str(exc)):
+                    usage.note_limit_hit(str(exc))
+                    if not (ctx.result or ctx.blocker):
+                        # Not the job's fault: it goes back in the queue, no failure alert.
+                        out = {"status": "deferred", "notes": f"Claude usage limit: {exc}"}
+                if out is None and not (ctx.result or ctx.blocker):
+                    out = {"status": "failed", "notes": f"agent error: {exc}"}
+            else:
+                usage.record(result_msg, task="apply", ref=f"app-{ctx.application_id}")
+            finished = True
+        finally:
+            await _settle_tabs(ctx, art_dir, bctx, before, finished and out is None)
+    if out is not None:
+        return out
     if out is not None:
         return out
 

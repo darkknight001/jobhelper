@@ -21,7 +21,7 @@
     </div>
   {% elif a.blocker %}
     <div class="banner" style="margin-top:10px"><b>Needs you:</b> {{ a.blocker }}<br>
-      Its tab stays open in the <a href="{{ vnc_url }}" target="_blank">remote browser</a>. Finish the step there, then tap Resume.</div>
+      Its tab stays open in the <a href="{{ vnc_url }}" target="_blank">remote browser</a> for the first few hours. Finish the step there, then tap Resume (it reopens the page if the tab was closed).</div>
   {% endif %}
   {% if a.status == 'apply_yourself' %}
     <div class="banner" style="margin-top:10px">

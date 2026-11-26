@@ -6,6 +6,7 @@ import contextlib
 import logging
 import random
 import re
+import time as _time
 from datetime import datetime, time, timedelta
 from typing import Any
 
@@ -132,9 +133,39 @@ def _holding() -> int | None:
                 a.status = "review_expired"
                 db.add_event(s, "review_expired", f"No decision within {hours}h; the queue moved on. "
                              "You can still submit it yourself and tap \"I submitted it\".", application=a)
+                agent.release_tabs_soon(a.id)
                 continue
             return a.id
     return None
+
+
+def _park_hours() -> float:
+    return config.settings()["apply"].get("park_tab_hours", 2)
+
+
+TAB_USERS = ("needs_user", "awaiting_review", "queued", "applying")   # statuses whose parked tab may still be used
+
+
+async def tidy_tabs() -> dict[str, int]:
+    """Close parked tabs nobody needs, so Chromium's memory stays bounded: applications no longer
+    waiting on a tab (apply_yourself, skipped...), needs_user tabs older than apply.park_tab_hours,
+    and needs_user tabs beyond apply.max_parked_tabs (oldest first). The application keeps its
+    place in the needs_user queue; answering or Resume opens a fresh tab."""
+    ttl, cap = float(_park_hours()) * 3600, int(config.settings()["apply"].get("max_parked_tabs", 3))
+    ids = list(agent.PARKED)
+    if not ids:
+        return {"closed": 0, "parked": 0}
+    with db.session() as s:
+        status = dict(s.execute(select(db.Application.id, db.Application.status).where(db.Application.id.in_(ids))).all())
+    age = {i: _time.time() - agent.PARKED_AT.get(i, 0) for i in ids}
+    drop = [i for i in ids if status.get(i) not in TAB_USERS or (status[i] == "needs_user" and age[i] > ttl)]
+    waiting = sorted((i for i in ids if i not in drop and status[i] == "needs_user"), key=age.get)  # newest first
+    drop += waiting[cap:]
+    for i in drop:
+        await agent.release_tabs(i)
+    if drop:
+        log.info("closed parked tabs of applications %s", drop)
+    return {"closed": len(drop), "parked": len(agent.PARKED)}
 
 
 # ------------------------------------------------------------------ restart / time limit
@@ -246,7 +277,7 @@ def move_to_apply_yourself(application_id: int, *, via: str = "dashboard") -> st
 
 def resume_blocked(application_id: int, answer: str | None = None, *, via: str = "dashboard") -> str:
     """Put a needs_user application back at the front of the queue. Its next run continues in the
-    tab it left open. With `answer` (to the question it stopped on), the answer is saved to the KB
+    tab it left open, or a fresh one once tidy_tabs has closed it. With `answer` (to the question it stopped on), the answer is saved to the KB
     first, so later applications answer that question themselves."""
     with db.session() as s:
         a = s.get(db.Application, application_id)
@@ -480,13 +511,13 @@ async def apply_one(application_id: int) -> dict[str, Any]:
         await notify.send(
             f"❓ #{application_id} {title} at {company} asks:\n{res['question']}\n\n"
             f"Tap an answer, or reply to this message with yours. It's saved to your knowledge base and the "
-            f"application continues where it stopped (its tab stays open; other jobs carry on meanwhile).\n"
+            f"application continues where it stopped (other jobs carry on meanwhile).\n"
             f"{notify.link(f'/applications/{application_id}')}",
             kind="blocker", buttons=telegram_bot.question_buttons(application_id, res.get("options") or []))
     elif status == "needs_user":
         await notify.send(
             f"⏸ Needs you: {title} at {company}\n{res.get('kind')}: {res.get('details')}\n"
-            f"Its tab stays open in the remote browser (other jobs carry on in their own tabs). Finish the "
+            f"Its tab stays open in the remote browser for {_park_hours()}h (other jobs carry on in their own tabs). Finish the "
             f"step there, then tap Resume:\n{notify.link(f'/applications/{application_id}')}",
             kind="blocker", buttons=telegram_bot.application_buttons(application_id, "needs_user"))
     elif status == "failed":
@@ -554,6 +585,7 @@ async def run_queue(max_runs: int = 3, *, ignore_window: bool = False,
                         break
                 try:
                     results.append(await _run_one(app_id))
+                    await tidy_tabs()
                     if results[-1]["status"] == "restarted":
                         break   # the restarted application runs next, on its own
                     if results[-1]["status"] == "timed_out":
